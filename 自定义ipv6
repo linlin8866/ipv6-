@@ -180,3 +180,176 @@ systemctl enable --now ipv6_dns_final
 
 echo -e "\n✅ 全部完成！IP + DNS 永久生效（重启依然有效）"
 '
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+一键脚本
+
+sudo bash -c '
+# ==============================================================
+# 终极全自动 IPv6 多IP脚本 - 自动网关版
+# 自动获取 IPv4 网关、IPv6 网关 | 永久DNS | 开机自启
+# ==============================================================
+
+#===================== 【仅修改这里 4 项】 =====================
+PREFIX="2602:f92a:100:e400::"
+PLEN=64
+GEN_COUNT=20
+MODE=6
+#================================================================
+
+# DNS（不用改）
+DNS4_1="8.8.8.8"
+DNS4_2="1.1.1.1"
+DNS4_3="9.9.9.9"
+DNS6_1="2001:4860:4860::8888"
+DNS6_2="2606:4700:4700::1111"
+DNS6_3="2620:0:ccc::2"
+
+# 自动获取网卡、网关
+NIC=$(ip -4 route show default | grep -oP "dev \K\S+" | head -1)
+GW4=$(ip -4 route show default | grep -oP "via \K[^ ]+" | head -1)
+GW6=$(ip -6 route show default | grep -oP "via \K[^ ]+" | head -1)
+
+[ -z "$NIC" ] && echo "❌ 未获取网卡" && exit 1
+[ -z "$GW4" ] && echo "❌ 未获取IPv4网关" && exit 1
+[ -z "$GW6" ] && echo "❌ 未获取IPv6网关" && exit 1
+
+echo -e "\n======================"
+echo "✅ 网卡: $NIC"
+echo "✅ IPv4网关: $GW4"
+echo "✅ IPv6网关: $GW6"
+echo "======================"
+
+# 模式配置
+case $MODE in
+  1)  SEG_CNT=1; S1=digit;  S2="";     S3="";     S4=""     ;;
+  2)  SEG_CNT=1; S1=letter; S2="";     S3="";     S4=""     ;;
+  3)  SEG_CNT=2; S1=digit;  S2=digit;  S3="";     S4=""     ;;
+  4)  SEG_CNT=2; S1=letter; S2=letter; S3="";     S4=""     ;;
+  5)  SEG_CNT=3; S1=letter; S2=letter; S3=letter; S4=""     ;;
+  6)  SEG_CNT=4; S1=letter; S2=letter; S3=letter; S4=mix    ;;
+  7)  SEG_CNT=4; S1=mix;    S2=mix;    S3=mix;    S4=mix    ;;
+  8)  SEG_CNT=1; S1=mix;    S2="";     S3="";     S4=""     ;;
+  9)  SEG_CNT=2; S1=mix;    S2=mix;    S3="";     S4=""     ;;
+  10) SEG_CNT=3; S1=digit;  S2=digit;  S3=digit;  S4=""     ;;
+  *) echo "❌ 模式错误"; exit 1 ;;
+esac
+
+rd() { echo -n $((RANDOM%10)); }
+rl() { local c="abcdef"; echo -n "${c:RANDOM%6:1}"; }
+rmx(){ local c="0123456789abcdef"; echo -n "${c:RANDOM%16:1}"; }
+
+gen_part(){
+  local t=$1
+  for((i=0;i<4;i++));do
+    case $t in digit) rd;; letter) rl;; mix) rmx;; esac
+  done
+}
+
+# 生成IPv6
+echo -e "\n👉 生成IPv6..."
+for((i=0;i<GEN_COUNT;i++));do
+  ip_part=""
+  for((s=1;s<=SEG_CNT;s++));do
+    var="S$s"; v=${!var}; [ -z "$v" ] && continue
+    part=$(gen_part $v)
+    ip_part="${ip_part:+${ip_part}:}${part}"
+  done
+  ip -6 addr add "$PREFIX$ip_part"/$PLEN dev $NIC 2>/dev/null
+done
+
+# 测速过滤
+echo -e "\n👉 测试连通性..."
+good_ips=()
+for ip in $(ip -6 addr show $NIC | grep -oP "inet6 \K[^/]+" | grep -v fe80); do
+  echo -n "测试 $ip ... "
+  if curl --interface $ip -6 -m 2 -s http://ip.sb >/dev/null 2>&1; then
+    echo "✅ 正常"
+    good_ips+=("$ip")
+  else
+    echo "❌ 剔除"
+    ip -6 addr del $ip/$PLEN dev $NIC 2>/dev/null
+  fi
+done
+
+echo -e "\n✅ 可用IPv6："
+printf "%s\n" "${good_ips[@]}"
+
+# DNS
+echo -e "\n👉 设置永久DNS..."
+chattr -i /etc/resolv.conf 2>/dev/null
+rm -f /etc/resolv.conf
+cat >/etc/resolv.conf <<EOF
+nameserver $DNS4_1
+nameserver $DNS4_2
+nameserver $DNS4_3
+nameserver $DNS6_1
+nameserver $DNS6_2
+nameserver $DNS6_3
+EOF
+chattr +i /etc/resolv.conf
+
+# 开机自启脚本
+cat >/usr/local/bin/ipv6_auto.sh <<EOF
+#!/bin/bash
+NIC="$NIC"
+PLEN="$PLEN"
+GW4="$GW4"
+GW6="$GW6"
+EOF
+
+for ip in "${good_ips[@]}"; do
+  echo "ip -6 addr add $ip/\$PLEN dev \$NIC 2>/dev/null" >>/usr/local/bin/ipv6_auto.sh
+done
+
+cat >>/usr/local/bin/ipv6_auto.sh <<EOF
+ip -4 route replace default via \$GW4 dev \$NIC
+ip -6 route replace default via \$GW6 dev \$NIC
+
+chattr -i /etc/resolv.conf 2>/dev/null
+rm -f /etc/resolv.conf
+cat >/etc/resolv.conf <<DNS_EOF
+nameserver $DNS4_1
+nameserver $DNS4_2
+nameserver $DNS4_3
+nameserver $DNS6_1
+nameserver $DNS6_2
+nameserver $DNS6_3
+DNS_EOF
+chattr +i /etc/resolv.conf
+EOF
+
+chmod +x /usr/local/bin/ipv6_auto.sh
+
+# 服务
+cat >/etc/systemd/system/ipv6_auto.service <<EOF
+[Unit]
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/bin/ipv6_auto.sh
+RemainAfterExit=yes
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now ipv6_auto
+
+echo -e "\n====================================="
+echo "✅ 全部配置完成！重启依然正常使用"
+echo "====================================="
+'
