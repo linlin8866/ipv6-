@@ -1,0 +1,182 @@
+sudo bash -c '
+# ==============================================
+# 全能 IPv6 生成脚本（10合1 + 永久DNS）
+# 模式说明（直接改 MODE 数字）
+# 1  = 1段纯数字        ::1234
+# 2  = 1段纯字母        ::abcd
+# 3  = 2段纯数字        ::1234:5678
+# 4  = 2段纯字母        ::abcd:efcd
+# 5  = 3段纯字母        ::aaaa:bbbb:cccc
+# 6  = 4段(前3字母+第4段混合) ::aaaa:bbbb:cccc:a1b2
+# 7  = 4段全混合        ::a1b2:c3d4:e5f6:7a8b
+# 8  = 1段字母数字混合   ::a1b2
+# 9  = 2段字母数字混合   ::a1b2:c3d4
+# 10 = 3段纯数字        ::1234:5678:9012
+# ==============================================
+# 网段与生成数量
+PREFIX="2602:f92a:100:e400::"
+PLEN=56
+GEN_COUNT=10
+MODE=8
+
+# ==============================================
+# DNS 配置（可自己修改，永久生效）
+# ==============================================
+IPv4_DNS1="8.8.8.8"
+IPv4_DNS2="1.1.1.1"
+IPv4_DNS3="9.9.9.9"
+
+IPv6_DNS1="2001:4860:4860::8888"
+IPv6_DNS2="2606:4700:4700::1111"
+IPv6_DNS3="2620:0:ccc::2"
+
+# ==============================================
+# 自动识别网卡
+# ==============================================
+NIC=$(ip -6 route show default | grep -oP "dev \K\S+" | head -1)
+if [ -z "$NIC" ]; then echo "❌ 未找到网卡"; exit 1; fi
+echo "✅ 网卡：$NIC | 模式：$MODE | 生成数量：$GEN_COUNT"
+
+# ==============================================
+# 10种模式配置
+# ==============================================
+case $MODE in
+  1)  SEGMENT_COUNT=1; SEG1="digit";  SEG2="";      SEG3="";      SEG4="" ;;
+  2)  SEGMENT_COUNT=1; SEG1="letter"; SEG2="";      SEG3="";      SEG4="" ;;
+  3)  SEGMENT_COUNT=2; SEG1="digit";  SEG2="digit"; SEG3="";      SEG4="" ;;
+  4)  SEGMENT_COUNT=2; SEG1="letter"; SEG2="letter";SEG3="";      SEG4="" ;;
+  5)  SEGMENT_COUNT=3; SEG1="letter"; SEG2="letter";SEG3="letter";SEG4="" ;;
+  6)  SEGMENT_COUNT=4; SEG1="letter"; SEG2="letter";SEG3="letter";SEG4="mix" ;;
+  7)  SEGMENT_COUNT=4; SEG1="mix";    SEG2="mix";   SEG3="mix";   SEG4="mix" ;;
+  8)  SEGMENT_COUNT=1; SEG1="mix";    SEG2="";      SEG3="";      SEG4="" ;;
+  9)  SEGMENT_COUNT=2; SEG1="mix";    SEG2="mix";   SEG3="";      SEG4="" ;;
+  10) SEGMENT_COUNT=3; SEG1="digit";  SEG2="digit"; SEG3="digit"; SEG4="" ;;
+  *) echo "❌ 模式错误(1-10)"; exit 1 ;;
+esac
+
+# ==============================================
+# 随机字符函数
+# ==============================================
+rand_letter() { local c="abcdef"; echo -n "${c:RANDOM%6:1}"; }
+rand_digit()  { echo -n $((RANDOM%10)); }
+rand_mix()    { local c="0123456789abcdef"; echo -n "${c:RANDOM%16:1}"; }
+
+gen_part() {
+  local type="$1"
+  for ((j=0; j<4; j++)); do
+    case "$type" in
+      digit)  rand_digit ;;
+      letter) rand_letter ;;
+      mix)    rand_mix ;;
+    esac
+  done
+}
+
+# ==============================================
+# 生成IP
+# ==============================================
+echo -e "\n👉 生成IP中..."
+for ((i=0; i<GEN_COUNT; i++)); do
+  ip_part=""
+  for ((seg=1; seg<=SEGMENT_COUNT; seg++)); do
+    t_var="SEG$seg"
+    t=${!t_var}
+    [ -z "$t" ] && continue
+    part=$(gen_part "$t")
+    ip_part="${ip_part:+${ip_part}:}${part}"
+  done
+  IP="$PREFIX$ip_part"
+  ip -6 addr add "$IP"/$PLEN dev "$NIC" 2>/dev/null
+done
+
+# ==============================================
+# 测试IP连通性，只留通的
+# ==============================================
+echo -e "\n👉 开始测试IP连通性..."
+WORKING=()
+for ip in $(ip -6 addr show "$NIC" | grep -oP "inet6 \K[^/]+" | grep -v fe80); do
+  echo -n "测试 $ip ... "
+  if curl --interface "$ip" -6 -m 2 -s http://ip.sb >/dev/null 2>&1; then
+    echo "✅ 通"
+    WORKING+=("$ip")
+  else
+    echo "❌ 删除"
+    ip -6 addr del "$ip"/$PLEN dev "$NIC" 2>/dev/null
+  fi
+done
+
+echo -e "\n✅ 最终可用IP："
+printf "%s\n" "${WORKING[@]}"
+
+# ==============================================
+# 永久设置 DNS（IPv4 + IPv6 各3个）
+# ==============================================
+echo -e "\n👉 设置永久DNS（IPv4+IPv6）..."
+
+rm -f /etc/resolv.conf
+cat >/etc/resolv.conf <<EOF
+nameserver $IPv4_DNS1
+nameserver $IPv4_DNS2
+nameserver $IPv4_DNS3
+nameserver $IPv6_DNS1
+nameserver $IPv6_DNS2
+nameserver $IPv6_DNS3
+EOF
+
+# 防止被系统覆盖，加锁
+chattr +i /etc/resolv.conf
+
+# ==============================================
+# 开机自启脚本（IP + DNS 永久生效）
+# ==============================================
+cat >/usr/local/bin/ipv6_dns_final.sh <<EOF
+#!/bin/bash
+NIC=\$(ip -6 route show default | grep -oP "dev \K\S+" | head -1)
+PLEN=$PLEN
+GW=\$(ip -6 route show default | grep -oP "via \K[0-9a-f:]+" | head -1)
+
+# 开机自动加可用IP
+EOF
+
+for ip in "${WORKING[@]}"; do
+  echo "ip -6 addr add $ip/\$PLEN dev \$NIC 2>/dev/null" >>/usr/local/bin/ipv6_dns_final.sh
+done
+
+cat >>/usr/local/bin/ipv6_dns_final.sh <<EOF
+# 开机自动修复DNS
+rm -f /etc/resolv.conf
+cat >>/etc/resolv.conf <<DNS_EOF
+nameserver $IPv4_DNS1
+nameserver $IPv4_DNS2
+nameserver $IPv4_DNS3
+nameserver $IPv6_DNS1
+nameserver $IPv6_DNS2
+nameserver $IPv6_DNS3
+DNS_EOF
+chattr +i /etc/resolv.conf
+
+ip -6 route replace default via \$GW dev \$NIC
+EOF
+
+chmod +x /usr/local/bin/ipv6_dns_final.sh
+
+cat >/etc/systemd/system/ipv6_dns_final.service <<EOF
+[Unit]
+Description=IPv6+DNS 开机自动配置
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/bin/ipv6_dns_final.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now ipv6_dns_final
+
+echo -e "\n✅ 全部完成！IP + DNS 永久生效（重启依然有效）"
+'
